@@ -1146,6 +1146,7 @@ class AuthState {
   //   1) Optional public MDM catalog lookup to resolve externalVersionId
   //   2) DownloadDispatch.woa/wa/ent/download (if 9610 LicenseRequired + auto_purchase ->
   //      MZFinance.woa/wa/buyProduct STDQ/GAME then retry ent/download)
+  //      If the requested version is refused (Mac variant), retry with the catalog's iPhone version
   //   3) Fallbacks: volumeStoreDownloadProduct -> DownloadDispatch /r/redownload
   // Returns normalized purchaseSuccess XML plist bytes on HTTP 200.
   bool configurator_acquire(const std::vector<uint8_t>& body, std::vector<uint8_t>& plist_out,
@@ -1338,6 +1339,11 @@ class AuthState {
           msgOut = "bad_asset_url";
           return false;
         }
+        // osxapps serves the Mac variant: not a zip, no usable SINF, nothing iOS can install.
+        if ([parsedUrl.host.lowercaseString isEqualToString:@"osxapps.itunes.apple.com"]) {
+          msgOut = "mac_asset";
+          return false;
+        }
 
         // Normalize into a clean purchaseSuccess XML plist that appstored accepts directly
         NSMutableDictionary* norm = [doc mutableCopy];
@@ -1446,28 +1452,45 @@ class AuthState {
       std::string failCode;
       std::string failMsg;
 
-      // Step 1: ent/download
-      if (run_ent_download(failCode, failMsg)) {
+      // Step 1: ent/download; if 9610 (LicenseRequired), purchase free license then retry it
+      auto run_ent_licensed = [&]() -> bool {
+        if (run_ent_download(failCode, failMsg)) return true;
+        logf("CFG    ent/download miss cred=%s item=%llu fail=%s msg=\"%s\"",
+             cred.tag, static_cast<unsigned long long>(itemId), failCode.c_str(), failMsg.c_str());
+        if (failCode != "9610" || !autoPurchase) return false;
+        std::string pFail;
+        std::string pMsg;
+        if (!run_free_purchase(pFail, pMsg)) {
+          failCode = pFail;
+          failMsg = pMsg;
+          return false;
+        }
+        if (run_ent_download(failCode, failMsg)) return true;
+        logf("CFG    ent/download retry miss cred=%s item=%llu fail=%s msg=\"%s\"",
+             cred.tag, static_cast<unsigned long long>(itemId), failCode.c_str(), failMsg.c_str());
+        return false;
+      };
+      if (run_ent_licensed()) {
         if (status_out) *status_out = 200;
         return true;
       }
-      logf("CFG    ent/download miss cred=%s item=%llu fail=%s msg=\"%s\"",
-           cred.tag, static_cast<unsigned long long>(itemId), failCode.c_str(), failMsg.c_str());
 
-      // Step 2: if 9610 (LicenseRequired), purchase free license then retry ent/download
-      if (failCode == "9610" && autoPurchase) {
-        std::string pFail;
-        std::string pMsg;
-        if (run_free_purchase(pFail, pMsg)) {
-          if (run_ent_download(failCode, failMsg)) {
+      // Step 2: MZBuy (dt:1) sells an app that also has a Mac variant as that variant, so the
+      // version appstored asks for can be one ent/download refuses (HTTP 403) and the fallbacks below
+      // answer with a Mac asset. Ask the catalog for the iPhone version and use that from here on.
+      // A 401 is about the credentials, not the version.
+      if (!reqEvid.empty() && failCode.empty() && failMsg != "HTTP 401") {
+        std::string cc = country_code_for_storefront(cred.storefront);
+        std::string iosEvid = lookup_ios_external_version(itemId, cc);
+        logf("CFG    MDM lookup item=%llu cc=%s refused evid=%s -> evid=%s",
+             static_cast<unsigned long long>(itemId), cc.c_str(), evid.c_str(),
+             iosEvid.empty() ? "none" : iosEvid.c_str());
+        if (!iosEvid.empty() && iosEvid != evid) {
+          evid = iosEvid;
+          if (run_ent_licensed()) {
             if (status_out) *status_out = 200;
             return true;
           }
-          logf("CFG    ent/download retry miss cred=%s item=%llu fail=%s msg=\"%s\"",
-               cred.tag, static_cast<unsigned long long>(itemId), failCode.c_str(), failMsg.c_str());
-        } else {
-          failCode = pFail;
-          failMsg = pMsg;
         }
       }
 
