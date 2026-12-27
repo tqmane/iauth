@@ -2605,6 +2605,20 @@ static NSData* extract_configurator_auth_payload(id req) {
                                          options:0 error:nil];
 }
 
+// The purchase went through, but for the Mac build of an app that also has an iPhone one. The reply's
+// version, metadata and asset all describe that build, and installd refuses the iPhone app under them.
+static bool is_mac_build_buy_response(NSDictionary* pd) {
+  if (![pd isKindOfClass:[NSDictionary class]]) return false;
+  NSArray* list = [pd[@"songList"] isKindOfClass:[NSArray class]] ? pd[@"songList"]
+                : ([pd[@"items"] isKindOfClass:[NSArray class]] ? pd[@"items"] : nil);
+  if (list.count != 1 || ![list[0] isKindOfClass:[NSDictionary class]]) return false;
+  NSDictionary* item = (NSDictionary*)list[0];
+  id url = item[@"URL"] ?: item[@"url"];
+  if (![url isKindOfClass:[NSString class]]) return false;
+  NSString* host = [NSURL URLWithString:(NSString*)url].host.lowercaseString;
+  return [host isEqualToString:@"osxapps.itunes.apple.com"];
+}
+
 // Schedule Configurator session bootstrap AFTER /auth/v1/native/fast succeeds (avoids HTTP 429 race).
 static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
   if (!jbody.length) return;
@@ -2798,13 +2812,15 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
     //   (a) MZBuy under MacAppStore (dt:1) rejects an iOS-only app as "App Not Compatible", OR
     //   (b) MZBuy returns fail=2072 ("Sign-In Required") on a free/redownload purchase AND a
     //       Configurator session is already authenticated (avoids Apple's HTTP 429 on rapid
-    //       /auth/v1/native/fast re-auth and directly acquires iOS-only apps in one shot).
+    //       /auth/v1/native/fast re-auth and directly acquires iOS-only apps in one shot), OR
+    //   (c) MZBuy sells the Mac build of an app: the Configurator reply describes the iPhone build.
     if (g_is_appstored && dd_is_buy_path(path) &&
         [decodedObj isKindOfClass:[NSDictionary class]]) {
       NSDictionary* decDict = (NSDictionary*)decodedObj;
       bool isIncompat = is_incompatible_buy_response(decDict);
       bool isSignInReq = !isIncompat && is_sign_in_required_buy_response(decDict);
-      if (isIncompat || isSignInReq) {
+      bool isMacBuild = !isIncompat && !isSignInReq && is_mac_build_buy_response(decDict);
+      if (isIncompat || isSignInReq || isMacBuild) {
         uint64_t itemId = 0;
         uint64_t evid = 0;
         uint64_t dsid = 0;
@@ -2815,8 +2831,9 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
         bool isFreeOrRdl = false;
         dd_extract_buy_context_from_task(task, &itemId, &evid, &dsid, &buyHost, &sf, &xtok,
                                          &cookieRaw, &isFreeOrRdl);
-        if (itemId > 0 && (isIncompat || isFreeOrRdl)) {
-          const char* reasonTag = isIncompat ? "incompatible" : "signin-2072-free";
+        if (isMacBuild) evid = 0;  // names the Mac build; the daemon looks up the iPhone one
+        if (itemId > 0 && (isIncompat || isMacBuild || isFreeOrRdl)) {
+          const char* reasonTag = isIncompat ? "incompatible" : isMacBuild ? "mac-build" : "signin-2072-free";
           bool savedOnly = isSignInReq;
           bool autoPurch = isFreeOrRdl;
           logf("PurchaseProtoResp %s item=%llu evid=%llu dsid=%llu free=%d host=%s -> Configurator fallback",
