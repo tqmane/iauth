@@ -1115,7 +1115,9 @@ static void hook_aias_did_complete(id self, SEL _cmd, NSURLSession* session, NSU
       long hsc = 0L;
       NSString* au = @"none";
       NSString* em = @"none";
+      NSString* sp = @"none";
       NSString* rkeys = @"none";
+      NSString* stkeys = @"none";
       if (buf.length > 0 && buf.length <= kAiasMaxTraceBytes) {
         id pl = [NSPropertyListSerialization propertyListWithData:buf options:0 format:NULL error:nil];
         if ([pl isKindOfClass:[NSDictionary class]]) {
@@ -1123,9 +1125,11 @@ static void hook_aias_did_complete(id self, SEL _cmd, NSURLSession* session, NSU
               ? (NSDictionary*)((NSDictionary*)pl)[@"Response"] : nil;
           if (rdict) {
             rkeys = join_key_names(rdict);
+            if ([rdict[@"sp"] isKindOfClass:[NSString class]] && [(NSString*)rdict[@"sp"] length] > 0) sp = rdict[@"sp"];
             NSDictionary* st = [rdict[@"Status"] isKindOfClass:[NSDictionary class]]
                 ? (NSDictionary*)rdict[@"Status"] : nil;
             if (st) {
+              stkeys = join_key_names(st);
               if ([st[@"ec"] respondsToSelector:@selector(integerValue)]) ec = static_cast<long>([st[@"ec"] integerValue]);
               if ([st[@"hsc"] respondsToSelector:@selector(integerValue)]) hsc = static_cast<long>([st[@"hsc"] integerValue]);
               if ([st[@"au"] isKindOfClass:[NSString class]] && [(NSString*)st[@"au"] length] > 0) au = st[@"au"];
@@ -1134,13 +1138,39 @@ static void hook_aias_did_complete(id self, SEL _cmd, NSURLSession* session, NSU
           }
         }
       }
-      logf("AIASResp path=%s http=%ld bytes=%lu ec=%ld hsc=%ld au=%s em=%.80s rkeys=[%s] err=%s",
+      logf("AIASResp path=%s http=%ld bytes=%lu ec=%ld hsc=%ld sp=%s au=%s em=%.80s rkeys=[%s] stkeys=[%s] err=%s",
            u.path.UTF8String ?: "/", httpSt, static_cast<unsigned long>(buf.length),
-           ec, hsc, au.UTF8String ?: "none", em.UTF8String ?: "none",
-           rkeys.UTF8String ?: "none", describe_error_brief(err).UTF8String ?: "nil:0");
+           ec, hsc, sp.UTF8String ?: "none", au.UTF8String ?: "none", em.UTF8String ?: "none",
+           rkeys.UTF8String ?: "none", stkeys.UTF8String ?: "none",
+           describe_error_brief(err).UTF8String ?: "nil:0");
     }
   }
   if (orig_aias_did_complete) orig_aias_did_complete(self, _cmd, session, task, err);
+}
+
+// AuthKit controller error tracing (zero PII: logs only ok flag + error domain/code)
+static void (*orig_ak_auth_ctrl_auth)(id, SEL, id, void (^)(NSDictionary*, NSError*)) = nullptr;
+static void hook_ak_auth_ctrl_auth(id self, SEL _cmd, id ctx, void (^completion)(NSDictionary*, NSError*)) {
+  if (!orig_ak_auth_ctrl_auth) return;
+  if (!completion) { orig_ak_auth_ctrl_auth(self, _cmd, ctx, nil); return; }
+  void (^origCb)(NSDictionary*, NSError*) = [completion copy];
+  orig_ak_auth_ctrl_auth(self, _cmd, ctx, ^(NSDictionary* res, NSError* err) {
+    logf("AKAuthCtrl.authenticate done ok=%d err=%s", res != nil ? 1 : 0,
+         describe_error_brief(err).UTF8String ?: "nil:0");
+    origCb(res, err);
+  });
+}
+
+static void (*orig_ak_authz_ctrl_perform)(id, SEL, id, void (^)(id, NSError*)) = nullptr;
+static void hook_ak_authz_ctrl_perform(id self, SEL _cmd, id ctx, void (^completion)(id, NSError*)) {
+  if (!orig_ak_authz_ctrl_perform) return;
+  if (!completion) { orig_ak_authz_ctrl_perform(self, _cmd, ctx, nil); return; }
+  void (^origCb)(id, NSError*) = [completion copy];
+  orig_ak_authz_ctrl_perform(self, _cmd, ctx, ^(id res, NSError* err) {
+    logf("AKAuthzCtrl.perform done ok=%d err=%s", res != nil ? 1 : 0,
+         describe_error_brief(err).UTF8String ?: "nil:0");
+    origCb(res, err);
+  });
 }
 
 // akd: AKAppleIDPushHelperService _publicAPSToken fast-nil guard (avoids 30s hang)
@@ -2553,6 +2583,15 @@ static NSString* describe_error_brief(id err) {
   NSDictionary* ui = e.userInfo;
   id sc = ui[@"AMSServerErrorCode"] ?: ui[@"AMSStatusCode"];
   id desc = ui[@"AMSDescription"] ?: ui[@"NSLocalizedFailureReason"] ?: e.localizedDescription;
+  NSError* under = [ui[NSUnderlyingErrorKey] isKindOfClass:[NSError class]]
+      ? (NSError*)ui[NSUnderlyingErrorKey] : nil;
+  if (under) {
+    return [NSString stringWithFormat:@"%@:%ld(sub=%@,%@,under=%@:%ld)",
+            e.domain ?: @"?", static_cast<long>(e.code),
+            sc ? [sc description] : @"0",
+            [desc isKindOfClass:[NSString class]] ? (NSString*)desc : @"nil",
+            under.domain ?: @"?", static_cast<long>(under.code)];
+  }
   return [NSString stringWithFormat:@"%@:%ld(sub=%@,%@)",
           e.domain ?: @"?", static_cast<long>(e.code),
           sc ? [sc description] : @"0",
@@ -5972,6 +6011,8 @@ void install_all_hooks() {
     added += hook_method("AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:", false, (IMP)hook_ak_srl_sign_common, (IMP*)&orig_ak_srl_sign_common);
     added += hook_method("RUIHTTPRequest", "loadRequest:", false, (IMP)hook_rui_load_req, (IMP*)&orig_rui_load_req);
     added += hook_method("RUIHTTPRequest", "_loadRequestMain:", false, (IMP)hook_rui_load_req_main, (IMP*)&orig_rui_load_req_main);
+    added += hook_method("AKAppleIDAuthenticationController", "authenticateWithContext:completion:", false, (IMP)hook_ak_auth_ctrl_auth, (IMP*)&orig_ak_auth_ctrl_auth);
+    added += hook_method("AKAuthorizationController", "performAuthorizationWithContext:completion:", false, (IMP)hook_ak_authz_ctrl_perform, (IMP*)&orig_ak_authz_ctrl_perform);
 
     if (g_is_akd) {
       added += hook_method("AIASSession",
@@ -6211,6 +6252,10 @@ bool name_in(const char* name, const char* const* list, size_t count) {
 }
 
 }  // namespace
+
+extern "C" void auth_compat_log_cstr(const char* msg) {
+  if (msg) logf("%s", msg);
+}
 
 __attribute__((constructor))
 static void auth_compat_init(void) {

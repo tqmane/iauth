@@ -18,7 +18,11 @@
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <atomic>
+
+extern "C" void auth_compat_log_cstr(const char *msg);
 
 extern "C" {
 int bootstrap_look_up(uint32_t bp, const char *service_name, uint32_t *sp);
@@ -39,9 +43,21 @@ static __thread int t_in_fp_xpc = 0;
 
 static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *) = NULL;
 static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef) = NULL;
+static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *) = NULL;
 static int (*orig_bootstrap_look_up)(uint32_t, const char *, uint32_t *) = NULL;
 static int (*orig_bootstrap_look_up2)(uint32_t, const char *, uint32_t *, pid_t, uint64_t) = NULL;
 static void *(*orig_xpc_create_mach)(const char *, void *, uint64_t) = NULL;
+static bool g_trace_sec_err = false;
+static std::atomic<int> g_sec_err_count{0};
+
+static void log_sec_err(const char *fn, OSStatus st) {
+  if (!g_trace_sec_err) return;
+  if (st == errSecSuccess || st == errSecItemNotFound || st == errSecDuplicateItem) return;
+  if (g_sec_err_count.fetch_add(1, std::memory_order_relaxed) >= 30) return;
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%s err=%d", fn, static_cast<int>(st));
+  auth_compat_log_cstr(buf);
+}
 
 static bool is_fairplay_service_name(const char *name) {
   if (!name) return false;
@@ -72,23 +88,39 @@ static CFDictionaryRef adjust_kc_dict(CFDictionaryRef dict) {
 
 static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
   CFDictionaryRef adj = t_in_sec_item == 0 ? adjust_kc_dict(attributes) : NULL;
-  if (!adj) return orig_SecItemAdd(attributes, result);
-  t_in_sec_item++;
-  OSStatus st = orig_SecItemAdd(adj, result);
-  t_in_sec_item--;
-  CFRelease(adj);
+  OSStatus st;
+  if (!adj) {
+    st = orig_SecItemAdd(attributes, result);
+  } else {
+    t_in_sec_item++;
+    st = orig_SecItemAdd(adj, result);
+    t_in_sec_item--;
+    CFRelease(adj);
+  }
+  log_sec_err("SecItemAdd", st);
   return st;
 }
 
 static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs) {
   CFDictionaryRef adjQ = t_in_sec_item == 0 ? adjust_kc_dict(query) : NULL;
   CFDictionaryRef adjA = t_in_sec_item == 0 ? adjust_kc_dict(attrs) : NULL;
-  if (!adjQ && !adjA) return orig_SecItemUpdate(query, attrs);
-  t_in_sec_item++;
-  OSStatus st = orig_SecItemUpdate(adjQ ? adjQ : query, adjA ? adjA : attrs);
-  t_in_sec_item--;
-  if (adjQ) CFRelease(adjQ);
-  if (adjA) CFRelease(adjA);
+  OSStatus st;
+  if (!adjQ && !adjA) {
+    st = orig_SecItemUpdate(query, attrs);
+  } else {
+    t_in_sec_item++;
+    st = orig_SecItemUpdate(adjQ ? adjQ : query, adjA ? adjA : attrs);
+    t_in_sec_item--;
+    if (adjQ) CFRelease(adjQ);
+    if (adjA) CFRelease(adjA);
+  }
+  log_sec_err("SecItemUpdate", st);
+  return st;
+}
+
+static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+  OSStatus st = orig_SecItemCopyMatching(query, result);
+  log_sec_err("SecItemCopyMatching", st);
   return st;
 }
 
@@ -172,6 +204,7 @@ int install_function_hooks(const char *process) {
   const bool keychain =
       in_list(process, kKeychainProcs, sizeof(kKeychainProcs) / sizeof(kKeychainProcs[0]));
   const bool store = in_list(process, kStoreProcs, sizeof(kStoreProcs) / sizeof(kStoreProcs[0]));
+  g_trace_sec_err = (strcmp(process, "akd") == 0 || strcmp(process, "AuthKitUIService") == 0);
   if (!keychain && !store) return 0;
 
   ms_hook_function_t hook = find_ms_hook_function();
@@ -187,6 +220,10 @@ int install_function_hooks(const char *process) {
   if (keychain) {
     add((void *)&SecItemAdd, (void *)&hook_SecItemAdd, (void **)&orig_SecItemAdd);
     add((void *)&SecItemUpdate, (void *)&hook_SecItemUpdate, (void **)&orig_SecItemUpdate);
+    if (g_trace_sec_err) {
+      add((void *)&SecItemCopyMatching, (void *)&hook_SecItemCopyMatching,
+          (void **)&orig_SecItemCopyMatching);
+    }
   }
   if (store) {
     add((void *)&bootstrap_look_up, (void *)&hook_bootstrap_look_up,
