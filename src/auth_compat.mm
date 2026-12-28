@@ -960,6 +960,9 @@ static void hook_apc_prov_comp(id self, SEL _cmd, void (^completion)(BOOL, NSErr
 }
 
 // AIASSession (akd): align GSA GsService2 headers + Request.cpd to provisioned ADI identity!
+static NSString* join_key_names(NSDictionary* d);
+static NSString* describe_error_brief(id err);
+
 static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id) = nullptr;
 static __thread int t_in_aias_hook = 0;
 
@@ -1033,11 +1036,17 @@ static id hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clie
             effData = [mData copy];
           }
         }
-        logf("AIASSession GSA path=%s op=%s has_cpd=%d aligned=1",
-             [(NSURL*)url path].UTF8String ?: "/", op, hasCpd ? 1 : 0);
+        NSString* bkeys = [data isKindOfClass:[NSDictionary class]] ? join_key_names((NSDictionary*)data) : @"none";
+        logf("AIASSession GSA path=%s op=%s has_cpd=%d team=%d cid=%d aligned=1 bkeys=[%s]",
+             [(NSURL*)url path].UTF8String ?: "/", op, hasCpd ? 1 : 0,
+             teamId != nil ? 1 : 0, clientId != nil ? 1 : 0,
+             bkeys.UTF8String ?: "none");
       } else {
-        logf("AIASSession GSA path=%s op=%s aligned=0 (no anisette)",
-             [(NSURL*)url path].UTF8String ?: "/", op);
+        NSString* bkeys = [data isKindOfClass:[NSDictionary class]] ? join_key_names((NSDictionary*)data) : @"none";
+        logf("AIASSession GSA path=%s op=%s aligned=0 (no anisette) team=%d cid=%d bkeys=[%s]",
+             [(NSURL*)url path].UTF8String ?: "/", op,
+             teamId != nil ? 1 : 0, clientId != nil ? 1 : 0,
+             bkeys.UTF8String ?: "none");
       }
       t_in_aias_hook--;
     }
@@ -1046,6 +1055,49 @@ static id hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clie
       ? orig_aias_req_with_url(self, _cmd, url, effData, effClientInfo, proxiedClientInfo,
                                companionClientInfo, teamId, clientId, effAddHdrs)
       : nil;
+}
+
+// akd: trace zero-PII GSA Response.Status fields (ec, hsc, au, em) without touching tokens/spd
+static id (*orig_akd_datatask_req_comp)(id, SEL, NSURLRequest*, void (^)(NSData*, NSURLResponse*, NSError*)) = nullptr;
+static id hook_akd_datatask_req_comp(id self, SEL _cmd, NSURLRequest* req,
+                                     void (^completion)(NSData*, NSURLResponse*, NSError*)) {
+  if (g_is_akd && completion && [req isKindOfClass:[NSURLRequest class]] &&
+      req.URL && url_is_gsa_host(req.URL.absoluteString)) {
+    NSString* hostCopy = [req.URL.host copy];
+    NSString* pathCopy = [req.URL.path copy];
+    void (^origCb)(NSData*, NSURLResponse*, NSError*) = [completion copy];
+    void (^wrap)(NSData*, NSURLResponse*, NSError*) = ^(NSData* data, NSURLResponse* resp, NSError* err) {
+      long httpSt = [resp isKindOfClass:[NSHTTPURLResponse class]]
+          ? static_cast<long>(((NSHTTPURLResponse*)resp).statusCode) : 0L;
+      long ec = 0L;
+      long hsc = 0L;
+      NSString* au = @"none";
+      NSString* em = @"none";
+      if (data.length > 0 && data.length < 262144) {
+        id pl = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+        if ([pl isKindOfClass:[NSDictionary class]]) {
+          NSDictionary* rdict = [((NSDictionary*)pl)[@"Response"] isKindOfClass:[NSDictionary class]]
+              ? (NSDictionary*)((NSDictionary*)pl)[@"Response"] : nil;
+          NSDictionary* st = (rdict && [rdict[@"Status"] isKindOfClass:[NSDictionary class]])
+              ? (NSDictionary*)rdict[@"Status"] : nil;
+          if (st) {
+            if ([st[@"ec"] respondsToSelector:@selector(integerValue)]) ec = static_cast<long>([st[@"ec"] integerValue]);
+            if ([st[@"hsc"] respondsToSelector:@selector(integerValue)]) hsc = static_cast<long>([st[@"hsc"] integerValue]);
+            if ([st[@"au"] isKindOfClass:[NSString class]] && [(NSString*)st[@"au"] length] > 0) au = st[@"au"];
+            if ([st[@"em"] isKindOfClass:[NSString class]] && [(NSString*)st[@"em"] length] > 0) em = st[@"em"];
+          }
+        }
+      }
+      logf("AKDResp host=%s path=%s http=%ld bytes=%lu ec=%ld hsc=%ld au=%s em=%.80s err=%s",
+           hostCopy.UTF8String ?: "?", pathCopy.UTF8String ?: "/",
+           httpSt, static_cast<unsigned long>(data.length), ec, hsc,
+           au.UTF8String ?: "none", em.UTF8String ?: "none",
+           describe_error_brief(err).UTF8String ?: "nil:0");
+      origCb(data, resp, err);
+    };
+    return orig_akd_datatask_req_comp ? orig_akd_datatask_req_comp(self, _cmd, req, wrap) : nil;
+  }
+  return orig_akd_datatask_req_comp ? orig_akd_datatask_req_comp(self, _cmd, req, completion) : nil;
 }
 
 // akd: AKAppleIDPushHelperService _publicAPSToken fast-nil guard (avoids 30s hang)
@@ -5882,6 +5934,8 @@ void install_all_hooks() {
       added += hook_method("AIASSession",
           "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
           false, (IMP)hook_aias_request_with_url, (IMP*)&orig_aias_req_with_url);
+      added += hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:",
+          false, (IMP)hook_akd_datatask_req_comp, (IMP*)&orig_akd_datatask_req_comp);
       added += hook_method("AKAppleIDPushHelperService", "_publicAPSToken", false, (IMP)hook_ak_public_aps_token, (IMP*)&orig_ak_public_aps_token);
       added += hook_method("AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:", false, (IMP)hook_ak_should_process_push, (IMP*)&orig_ak_should_process_push);
     }
@@ -6120,6 +6174,7 @@ static void auth_compat_init(void) {
       "akd", "accountsd", "appleaccountd", "cdpd", "mobileactivationd",
       "Preferences", "Setup", "PurpleBuddy", "cloudd", "apsd", "ind",
       "identityservicesd", "familycircled",
+      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
   };
   static const char* const kStoreProcs[] = {
       "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
@@ -6139,7 +6194,10 @@ static void auth_compat_init(void) {
   g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
   g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 
-  g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore;
+  g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore ||
+                      strcmp(g_proc, "AuthKitUIService") == 0 ||
+                      strcmp(g_proc, "AuthenticationServicesUI") == 0 ||
+                      strcmp(g_proc, "AuthorizationPromptService") == 0;
   g_wants_aa_hooks = g_is_preferences || g_is_appleaccountd || g_is_accountsd ||
                      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "familycircled") == 0;
   g_wants_icloud_align = g_wants_aa_hooks;
