@@ -101,25 +101,127 @@ static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
   return st;
 }
 
+static bool is_undecryptable_kc_err(OSStatus st) {
+  return st == errSecNotAvailable || st == errSecDecode;
+}
+
+static void merge_dict_entry(const void *key, const void *value, void *context) {
+  CFDictionarySetValue((CFMutableDictionaryRef)context, key, value);
+}
+
+static CFMutableDictionaryRef make_specific_genp_delete_query(CFDictionaryRef dict) {
+  if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) return NULL;
+  CFTypeRef cls = CFDictionaryGetValue(dict, kSecClass);
+  if (!cls || CFGetTypeID(cls) != CFStringGetTypeID() ||
+      !CFEqual(cls, kSecClassGenericPassword)) {
+    return NULL;
+  }
+  CFTypeRef svc = CFDictionaryGetValue(dict, kSecAttrService);
+  CFTypeRef acct = CFDictionaryGetValue(dict, kSecAttrAccount);
+  if (!svc || !acct) return NULL;
+  CFTypeRef limit = CFDictionaryGetValue(dict, kSecMatchLimit);
+  if (limit && CFGetTypeID(limit) == CFStringGetTypeID() &&
+      CFEqual(limit, kSecMatchLimitAll)) {
+    return NULL;
+  }
+  CFMutableDictionaryRef delQ =
+      CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                &kCFTypeDictionaryKeyCallBacks,
+                                &kCFTypeDictionaryValueCallBacks);
+  if (!delQ) return NULL;
+  CFDictionarySetValue(delQ, kSecClass, cls);
+  CFDictionarySetValue(delQ, kSecAttrService, svc);
+  CFDictionarySetValue(delQ, kSecAttrAccount, acct);
+  const CFStringRef optKeys[] = {
+      kSecAttrAccessGroup,
+      kSecAttrSynchronizable,
+      kSecUseDataProtectionKeychain,
+  };
+  for (size_t i = 0; i < sizeof(optKeys) / sizeof(optKeys[0]); ++i) {
+    CFTypeRef v = CFDictionaryGetValue(dict, optKeys[i]);
+    if (v != NULL) CFDictionarySetValue(delQ, optKeys[i], v);
+  }
+  return delQ;
+}
+
+static std::atomic<uint32_t> g_kc_heal_count{0};
+
 static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs) {
   CFDictionaryRef adjQ = t_in_sec_item == 0 ? adjust_kc_dict(query) : NULL;
   CFDictionaryRef adjA = t_in_sec_item == 0 ? adjust_kc_dict(attrs) : NULL;
+  CFDictionaryRef effQ = adjQ ? adjQ : query;
+  CFDictionaryRef effA = adjA ? adjA : attrs;
   OSStatus st;
   if (!adjQ && !adjA) {
     st = orig_SecItemUpdate(query, attrs);
   } else {
     t_in_sec_item++;
-    st = orig_SecItemUpdate(adjQ ? adjQ : query, adjA ? adjA : attrs);
+    st = orig_SecItemUpdate(effQ, effA);
     t_in_sec_item--;
-    if (adjQ) CFRelease(adjQ);
-    if (adjA) CFRelease(adjA);
   }
+  if (t_in_sec_item == 0 && is_undecryptable_kc_err(st)) {
+    CFMutableDictionaryRef delQ = make_specific_genp_delete_query(query);
+    if (delQ) {
+      t_in_sec_item++;
+      OSStatus dst = SecItemDelete(delQ);
+      t_in_sec_item--;
+      if (dst == errSecSuccess) {
+        CFMutableDictionaryRef addDict =
+            CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, delQ);
+        if (addDict) {
+          CFDictionaryApplyFunction(effA, merge_dict_entry, addDict);
+          CFDictionaryRef adjAdd = adjust_kc_dict(addDict);
+          t_in_sec_item++;
+          OSStatus ast = orig_SecItemAdd(adjAdd ? adjAdd : addDict, NULL);
+          t_in_sec_item--;
+          if (adjAdd) CFRelease(adjAdd);
+          CFRelease(addDict);
+          CFRelease(delQ);
+          if (adjQ) CFRelease(adjQ);
+          if (adjA) CFRelease(adjA);
+          uint32_t n = g_kc_heal_count.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (n <= 20 || (n % 50) == 0) {
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                     "SecItemUpdate replaced undecryptable item #%u (orig=%d) -> add=%d",
+                     n, static_cast<int>(st), static_cast<int>(ast));
+            auth_compat_log_cstr(buf);
+          }
+          return ast;
+        }
+      }
+      CFRelease(delQ);
+    }
+  }
+  if (adjQ) CFRelease(adjQ);
+  if (adjA) CFRelease(adjA);
   log_sec_err("SecItemUpdate", st);
   return st;
 }
 
 static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
   OSStatus st = orig_SecItemCopyMatching(query, result);
+  if (t_in_sec_item == 0 && is_undecryptable_kc_err(st)) {
+    CFMutableDictionaryRef delQ = make_specific_genp_delete_query(query);
+    if (delQ) {
+      t_in_sec_item++;
+      OSStatus dst = SecItemDelete(delQ);
+      t_in_sec_item--;
+      CFRelease(delQ);
+      if (dst == errSecSuccess) {
+        uint32_t n = g_kc_heal_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 20 || (n % 50) == 0) {
+          char buf[128];
+          snprintf(buf, sizeof(buf),
+                   "SecItemCopyMatching purged undecryptable item #%u (orig=%d) -> errSecItemNotFound",
+                   n, static_cast<int>(st));
+          auth_compat_log_cstr(buf);
+        }
+        if (result) *result = NULL;
+        return errSecItemNotFound;
+      }
+    }
+  }
   log_sec_err("SecItemCopyMatching", st);
   return st;
 }
@@ -220,10 +322,8 @@ int install_function_hooks(const char *process) {
   if (keychain) {
     add((void *)&SecItemAdd, (void *)&hook_SecItemAdd, (void **)&orig_SecItemAdd);
     add((void *)&SecItemUpdate, (void *)&hook_SecItemUpdate, (void **)&orig_SecItemUpdate);
-    if (g_trace_sec_err) {
-      add((void *)&SecItemCopyMatching, (void *)&hook_SecItemCopyMatching,
-          (void **)&orig_SecItemCopyMatching);
-    }
+    add((void *)&SecItemCopyMatching, (void *)&hook_SecItemCopyMatching,
+        (void **)&orig_SecItemCopyMatching);
   }
   if (store) {
     add((void *)&bootstrap_look_up, (void *)&hook_bootstrap_look_up,
