@@ -2495,6 +2495,8 @@ static bool is_incompatible_buy_response(NSDictionary* pd) {
       @"not compatible", @"incompatible", @"not available for mac",
       @"requires ios", @"requires iphone", @"not supported on this",
       @"不兼容", @"不相容", @"不支持此设备", @"不支持此装置", @"不支援此裝置",
+      @"互換性がありません", @"互換性がないため", @"互換性がない",
+      @"お使いのmacと互換性がない", @"このデバイスでは利用できません",
       @"mzbuy.incompatible", @"incompatibledevice", @"devicenotsupported",
       @"notsupportedondevice", @"app not compatible",
     ];
