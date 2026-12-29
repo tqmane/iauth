@@ -133,18 +133,36 @@ static void log_unhealed_kc_err(const char *fn, OSStatus st, CFDictionaryRef dic
   bool hasAcct = false;
   bool hasGrp = false;
   bool limitAll = false;
+  char clsBuf[20] = "none";
+  char svcBuf[68] = "none";
   if (dict && CFGetTypeID(dict) == CFDictionaryGetTypeID()) {
-    hasSvc = is_nonempty_sec_attr(CFDictionaryGetValue(dict, kSecAttrService));
+    CFTypeRef clsVal = CFDictionaryGetValue(dict, kSecClass);
+    if (clsVal && CFGetTypeID(clsVal) == CFStringGetTypeID()) {
+      CFStringGetCString((CFStringRef)clsVal, clsBuf, sizeof(clsBuf), kCFStringEncodingUTF8);
+    }
+    CFTypeRef svcVal = CFDictionaryGetValue(dict, kSecAttrService);
+    hasSvc = is_nonempty_sec_attr(svcVal);
+    if (svcVal && CFGetTypeID(svcVal) == CFStringGetTypeID()) {
+      if (CFStringGetCString((CFStringRef)svcVal, svcBuf, sizeof(svcBuf), kCFStringEncodingUTF8)) {
+        if (strchr(svcBuf, '@') != NULL) {
+          snprintf(svcBuf, sizeof(svcBuf), "<redacted>");
+        }
+      } else {
+        snprintf(svcBuf, sizeof(svcBuf), "<nonutf8>");
+      }
+    } else if (hasSvc) {
+      snprintf(svcBuf, sizeof(svcBuf), "<data>");
+    }
     hasAcct = is_nonempty_sec_attr(CFDictionaryGetValue(dict, kSecAttrAccount));
     hasGrp = (CFDictionaryGetValue(dict, kSecAttrAccessGroup) != NULL);
     CFTypeRef lim = CFDictionaryGetValue(dict, kSecMatchLimit);
     limitAll = (lim && CFGetTypeID(lim) == CFStringGetTypeID() &&
                 CFEqual(lim, kSecMatchLimitAll));
   }
-  char buf[160];
+  char buf[280];
   snprintf(buf, sizeof(buf),
-           "%s unhealed err=%d hasSvc=%d hasAcct=%d hasGrp=%d limitAll=%d delSt=%d",
-           fn, static_cast<int>(st), hasSvc ? 1 : 0, hasAcct ? 1 : 0,
+           "%s unhealed err=%d cls=%.16s svc=%.64s hasSvc=%d hasAcct=%d hasGrp=%d limitAll=%d delSt=%d",
+           fn, static_cast<int>(st), clsBuf, svcBuf, hasSvc ? 1 : 0, hasAcct ? 1 : 0,
            hasGrp ? 1 : 0, limitAll ? 1 : 0, static_cast<int>(delSt));
   auth_compat_log_cstr(buf);
 }
