@@ -139,48 +139,6 @@ static CFMutableDictionaryRef make_specific_genp_delete_query(CFDictionaryRef di
 }
 
 static std::atomic<uint32_t> g_kc_heal_count{0};
-static std::atomic<uint32_t> g_kc_unhealed_count{0};
-
-static void log_unhealed_kc_err(const char *fn, OSStatus st, CFDictionaryRef dict, OSStatus delSt) {
-  uint32_t n = g_kc_unhealed_count.fetch_add(1, std::memory_order_relaxed);
-  if (n >= 20) return;
-  bool hasSvc = false;
-  bool hasAcct = false;
-  bool hasGrp = false;
-  bool limitAll = false;
-  char clsBuf[20] = "none";
-  char svcBuf[68] = "none";
-  if (dict && CFGetTypeID(dict) == CFDictionaryGetTypeID()) {
-    CFTypeRef clsVal = CFDictionaryGetValue(dict, kSecClass);
-    if (clsVal && CFGetTypeID(clsVal) == CFStringGetTypeID()) {
-      CFStringGetCString((CFStringRef)clsVal, clsBuf, sizeof(clsBuf), kCFStringEncodingUTF8);
-    }
-    CFTypeRef svcVal = CFDictionaryGetValue(dict, kSecAttrService);
-    hasSvc = is_nonempty_sec_attr(svcVal);
-    if (svcVal && CFGetTypeID(svcVal) == CFStringGetTypeID()) {
-      if (CFStringGetCString((CFStringRef)svcVal, svcBuf, sizeof(svcBuf), kCFStringEncodingUTF8)) {
-        if (strchr(svcBuf, '@') != NULL) {
-          snprintf(svcBuf, sizeof(svcBuf), "<redacted>");
-        }
-      } else {
-        snprintf(svcBuf, sizeof(svcBuf), "<nonutf8>");
-      }
-    } else if (hasSvc) {
-      snprintf(svcBuf, sizeof(svcBuf), "<data>");
-    }
-    hasAcct = is_nonempty_sec_attr(CFDictionaryGetValue(dict, kSecAttrAccount));
-    hasGrp = (CFDictionaryGetValue(dict, kSecAttrAccessGroup) != NULL);
-    CFTypeRef lim = CFDictionaryGetValue(dict, kSecMatchLimit);
-    limitAll = (lim && CFGetTypeID(lim) == CFStringGetTypeID() &&
-                CFEqual(lim, kSecMatchLimitAll));
-  }
-  char buf[280];
-  snprintf(buf, sizeof(buf),
-           "%s unhealed err=%d cls=%.16s svc=%.64s hasSvc=%d hasAcct=%d hasGrp=%d limitAll=%d delSt=%d",
-           fn, static_cast<int>(st), clsBuf, svcBuf, hasSvc ? 1 : 0, hasAcct ? 1 : 0,
-           hasGrp ? 1 : 0, limitAll ? 1 : 0, static_cast<int>(delSt));
-  auth_compat_log_cstr(buf);
-}
 
 static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
   CFDictionaryRef adj = t_in_sec_item == 0 ? adjust_kc_dict(attributes) : NULL;
@@ -195,10 +153,9 @@ static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
   }
   if (t_in_sec_item == 0 && is_undecryptable_kc_err(st)) {
     CFMutableDictionaryRef delQ = make_specific_genp_delete_query(effAttrs);
-    OSStatus dst = errSecParam;
     if (delQ) {
       t_in_sec_item++;
-      dst = SecItemDelete(delQ);
+      OSStatus dst = SecItemDelete(delQ);
       t_in_sec_item--;
       CFRelease(delQ);
       if (dst == errSecSuccess) {
@@ -217,7 +174,6 @@ static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
         return ast;
       }
     }
-    log_unhealed_kc_err("SecItemAdd", st, effAttrs, dst);
   }
   if (adj) CFRelease(adj);
   return st;
@@ -238,10 +194,9 @@ static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
   }
   if (t_in_sec_item == 0 && is_undecryptable_kc_err(st)) {
     CFMutableDictionaryRef delQ = make_specific_genp_delete_query(effQ);
-    OSStatus dst = errSecParam;
     if (delQ) {
       t_in_sec_item++;
-      dst = SecItemDelete(delQ);
+      OSStatus dst = SecItemDelete(delQ);
       t_in_sec_item--;
       if (dst == errSecSuccess) {
         CFMutableDictionaryRef addDict =
@@ -270,7 +225,6 @@ static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
       }
       CFRelease(delQ);
     }
-    log_unhealed_kc_err("SecItemUpdate", st, effQ, dst);
   }
   if (adjQ) CFRelease(adjQ);
   if (adjA) CFRelease(adjA);
@@ -281,10 +235,9 @@ static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *resul
   OSStatus st = orig_SecItemCopyMatching(query, result);
   if (t_in_sec_item == 0 && is_undecryptable_kc_err(st)) {
     CFMutableDictionaryRef delQ = make_specific_genp_delete_query(query);
-    OSStatus dst = errSecParam;
     if (delQ) {
       t_in_sec_item++;
-      dst = SecItemDelete(delQ);
+      OSStatus dst = SecItemDelete(delQ);
       t_in_sec_item--;
       CFRelease(delQ);
       if (dst == errSecSuccess) {
@@ -300,7 +253,6 @@ static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *resul
         return errSecItemNotFound;
       }
     }
-    log_unhealed_kc_err("SecItemCopyMatching", st, query, dst);
   }
   return st;
 }
