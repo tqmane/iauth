@@ -91,6 +91,7 @@ bool g_is_appleaccountd = false;
 bool g_is_cdpd = false;
 bool g_is_mad = false;
 bool g_is_cloudd = false;
+bool g_is_sbd = false;
 bool g_wants_baa_hooks = false;
 bool g_wants_aa_hooks = false;
 bool g_wants_icloud_align = false;
@@ -2016,49 +2017,6 @@ static BOOL hook_acd_mgr_set(id self, SEL _cmd, id item, id svc, id user, id grp
   return orig_acd_mgr_set ? orig_acd_mgr_set(self, _cmd, item, svc, user, grp, remap_accessibility_obj(acc), syncable, NO, remap_kc_options(opts), err) : NO;
 }
 
-static void (*orig_cdpd_handle_state)(id, SEL, id, id, void (^)(BOOL, BOOL, NSError*)) = nullptr;
-static void hook_cdpd_handle_state(id self, SEL _cmd, id ctx, id uiProvider, void (^completion)(BOOL, BOOL, NSError*)) {
-  if (uiProvider != nil) {
-    logf("cdpd: handleCloudDataProtectionState interactive -> short-circuit (YES, NO, nil)");
-    if (completion) {
-      void (^cb)(BOOL, BOOL, NSError*) = [completion copy];
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ cb(YES, NO, nil); });
-    }
-    return;
-  }
-  if (orig_cdpd_handle_state) orig_cdpd_handle_state(self, _cmd, ctx, uiProvider, completion);
-}
-
-static void (*orig_cdpd_repair_cdp)(id, SEL, id, id, void (^)(BOOL, NSError*)) = nullptr;
-static void hook_cdpd_repair_cdp(id self, SEL _cmd, id ctx, id uiProvider, void (^completion)(BOOL, NSError*)) {
-  if (uiProvider != nil) {
-    logf("cdpd: repairCloudDataProtectionState interactive -> short-circuit");
-    reply_ok_bool_async(completion, YES);
-    return;
-  }
-  if (orig_cdpd_repair_cdp) orig_cdpd_repair_cdp(self, _cmd, ctx, uiProvider, completion);
-}
-
-static void (*orig_cdpd_repair_pdp)(id, SEL, id, id, void (^)(BOOL, NSError*)) = nullptr;
-static void hook_cdpd_repair_pdp(id self, SEL _cmd, id ctx, id uiProvider, void (^completion)(BOOL, NSError*)) {
-  if (uiProvider != nil) {
-    logf("cdpd: repairPDPState interactive -> short-circuit");
-    reply_ok_bool_async(completion, YES);
-    return;
-  }
-  if (orig_cdpd_repair_pdp) orig_cdpd_repair_pdp(self, _cmd, ctx, uiProvider, completion);
-}
-
-static void (*orig_cdpd_should_repair)(id, SEL, id, BOOL, void (^)(BOOL, NSError*)) = nullptr;
-static void hook_cdpd_should_repair(id, SEL, id, BOOL, void (^completion)(BOOL, NSError*)) {
-  reply_ok_bool_async(completion, NO);
-}
-
-static void (*orig_cdpd_should_auth_repair)(id, SEL, id, BOOL, void (^)(BOOL, NSError*)) = nullptr;
-static void hook_cdpd_should_auth_repair(id, SEL, id, BOOL, void (^completion)(BOOL, NSError*)) {
-  reply_ok_bool_async(completion, NO);
-}
-
 static void (*orig_cdpd_should_silent_escrow)(id, SEL, id, BOOL, void (^)(BOOL, NSError*)) = nullptr;
 static void hook_cdpd_should_silent_escrow(id, SEL, id, BOOL, void (^completion)(BOOL, NSError*)) {
   reply_ok_bool_async(completion, NO);
@@ -2492,11 +2450,12 @@ static NSString* describe_error_brief(id err) {
   return out.length > 160 ? [out substringToIndex:160] : out;
 }
 
-// cloudd: align NSURLSession/C2Session iCloud requests with provisioned ADI identity
+// cloudd/com.apple.sbd/cdpd: align NSURLSession/C2Session iCloud requests with provisioned ADI identity
 static __thread int t_in_ck_hook = 0;
 
-static NSURLRequest* align_cloudd_request(NSURLRequest* req) {
-  if (!g_is_cloudd || t_in_ck_hook > 0 || ![req isKindOfClass:[NSURLRequest class]] || !req.URL) {
+static NSURLRequest* align_icloud_session_request(NSURLRequest* req) {
+  if (!(g_is_cloudd || g_is_sbd || g_is_cdpd) || t_in_ck_hook > 0 ||
+      ![req isKindOfClass:[NSURLRequest class]] || !req.URL) {
     return req;
   }
   if (!url_is_icloud_host(req.URL.absoluteString)) return req;
@@ -2523,7 +2482,7 @@ static NSURLRequest* align_cloudd_request(NSURLRequest* req) {
       eff = mreq;
       static std::atomic<uint32_t> s_ck_align_log{0};
       if (s_ck_align_log.fetch_add(1, std::memory_order_relaxed) < 20) {
-        logf("aligned cloudd host=%s path=%s",
+        logf("aligned icloud host=%s path=%s",
              mreq.URL.host.UTF8String ?: "?", mreq.URL.path.UTF8String ?: "/");
       }
     }
@@ -2534,15 +2493,28 @@ static NSURLRequest* align_cloudd_request(NSURLRequest* req) {
 
 static id (*orig_ck_datatask_req)(id, SEL, NSURLRequest*) = nullptr;
 static id hook_ck_datatask_req(id self, SEL _cmd, NSURLRequest* req) {
-  NSURLRequest* effReq = g_is_cloudd ? align_cloudd_request(req) : req;
+  NSURLRequest* effReq = (g_is_cloudd || g_is_sbd || g_is_cdpd) ? align_icloud_session_request(req) : req;
   return orig_ck_datatask_req ? orig_ck_datatask_req(self, _cmd, effReq) : nil;
 }
 
 static id (*orig_ck_datatask_req_comp)(id, SEL, NSURLRequest*, void (^)(NSData*, NSURLResponse*, NSError*)) = nullptr;
 static id hook_ck_datatask_req_comp(id self, SEL _cmd, NSURLRequest* req,
                                     void (^completion)(NSData*, NSURLResponse*, NSError*)) {
-  NSURLRequest* effReq = g_is_cloudd ? align_cloudd_request(req) : req;
+  NSURLRequest* effReq = (g_is_cloudd || g_is_sbd || g_is_cdpd) ? align_icloud_session_request(req) : req;
   return orig_ck_datatask_req_comp ? orig_ck_datatask_req_comp(self, _cmd, effReq, completion) : nil;
+}
+
+static id (*orig_ck_uploadtask_req)(id, SEL, NSURLRequest*, NSData*) = nullptr;
+static id hook_ck_uploadtask_req(id self, SEL _cmd, NSURLRequest* req, NSData* bodyData) {
+  NSURLRequest* effReq = (g_is_cloudd || g_is_sbd || g_is_cdpd) ? align_icloud_session_request(req) : req;
+  return orig_ck_uploadtask_req ? orig_ck_uploadtask_req(self, _cmd, effReq, bodyData) : nil;
+}
+
+static id (*orig_ck_uploadtask_req_comp)(id, SEL, NSURLRequest*, NSData*, void (^)(NSData*, NSURLResponse*, NSError*)) = nullptr;
+static id hook_ck_uploadtask_req_comp(id self, SEL _cmd, NSURLRequest* req, NSData* bodyData,
+                                      void (^completion)(NSData*, NSURLResponse*, NSError*)) {
+  NSURLRequest* effReq = (g_is_cloudd || g_is_sbd || g_is_cdpd) ? align_icloud_session_request(req) : req;
+  return orig_ck_uploadtask_req_comp ? orig_ck_uploadtask_req_comp(self, _cmd, effReq, bodyData, completion) : nil;
 }
 
 static char kSynthBuyAssocKey;
@@ -6005,11 +5977,6 @@ void install_all_hooks() {
   }
 
   if (g_is_cdpd) {
-    added += hook_method("CDPDClientHandler", "handleCloudDataProtectionStateWithContext:uiProvider:completion:", false, (IMP)hook_cdpd_handle_state, (IMP*)&orig_cdpd_handle_state);
-    added += hook_method("CDPDClientHandler", "repairCloudDataProtectionStateWithContext:uiProvider:completion:", false, (IMP)hook_cdpd_repair_cdp, (IMP*)&orig_cdpd_repair_cdp);
-    added += hook_method("CDPDClientHandler", "repairPDPStateWithContext:uiProvider:completion:", false, (IMP)hook_cdpd_repair_pdp, (IMP*)&orig_cdpd_repair_pdp);
-    added += hook_method("CDPDClientHandler", "shouldPerformRepairForContext:forceFetch:completion:", false, (IMP)hook_cdpd_should_repair, (IMP*)&orig_cdpd_should_repair);
-    added += hook_method("CDPDClientHandler", "shouldPerformAuthenticatedRepairForContext:forceFetch:completion:", false, (IMP)hook_cdpd_should_auth_repair, (IMP*)&orig_cdpd_should_auth_repair);
     added += hook_method("CDPDClientHandler", "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:", false, (IMP)hook_cdpd_should_silent_escrow, (IMP*)&orig_cdpd_should_silent_escrow);
     added += hook_method("CDPDStateMachine", "shouldAllowCDPEnrollment", false, (IMP)hook_cdpd_allow_enroll, (IMP*)&orig_cdpd_allow_enroll);
   }
@@ -6135,11 +6102,15 @@ void install_all_hooks() {
                          true, (IMP)hook_mi_validate_sig, (IMP*)&orig_mi_validate_sig);
   }
 
-  if (g_is_cloudd) {
+  if (g_is_cloudd || g_is_sbd || g_is_cdpd) {
     added += hook_method("NSURLSession", "dataTaskWithRequest:",
                          false, (IMP)hook_ck_datatask_req, (IMP*)&orig_ck_datatask_req);
     added += hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:",
                          false, (IMP)hook_ck_datatask_req_comp, (IMP*)&orig_ck_datatask_req_comp);
+    added += hook_method("NSURLSession", "uploadTaskWithRequest:fromData:",
+                         false, (IMP)hook_ck_uploadtask_req, (IMP*)&orig_ck_uploadtask_req);
+    added += hook_method("NSURLSession", "uploadTaskWithRequest:fromData:completionHandler:",
+                         false, (IMP)hook_ck_uploadtask_req_comp, (IMP*)&orig_ck_uploadtask_req_comp);
   }
 
   pthread_mutex_unlock(&g_hook_mu);
@@ -6209,7 +6180,7 @@ static void auth_compat_init(void) {
   snprintf(g_proc, sizeof(g_proc), "%s", p ? p : "?");
 
   static const char* const kAuthProcs[] = {
-      "akd", "accountsd", "appleaccountd", "cdpd", "mobileactivationd",
+      "akd", "accountsd", "appleaccountd", "cdpd", "com.apple.sbd", "mobileactivationd",
       "Preferences", "Setup", "PurpleBuddy", "cloudd", "apsd", "ind",
       "identityservicesd", "familycircled",
       "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
@@ -6232,6 +6203,7 @@ static void auth_compat_init(void) {
   g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
   g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
   g_is_cloudd = (strcmp(g_proc, "cloudd") == 0);
+  g_is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
 
   g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore ||
                       strcmp(g_proc, "AuthKitUIService") == 0 ||
@@ -6239,7 +6211,7 @@ static void auth_compat_init(void) {
                       strcmp(g_proc, "AuthorizationPromptService") == 0;
   g_wants_aa_hooks = g_is_preferences || g_is_appleaccountd || g_is_accountsd ||
                      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "familycircled") == 0;
-  g_wants_icloud_align = g_wants_aa_hooks || strcmp(g_proc, "cloudd") == 0;
+  g_wants_icloud_align = g_wants_aa_hooks || g_is_cloudd || g_is_sbd || g_is_cdpd;
   g_wants_aa_token_align = g_is_preferences || g_is_appleaccountd || g_is_accountsd;
 
   if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) return;

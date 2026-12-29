@@ -32,6 +32,7 @@
 			<string>accountsd</string>
 			<string>appleaccountd</string>
 			<string>cdpd</string>
+			<string>com.apple.sbd</string>
 			<string>cloudd</string>
 			<string>apsd</string>
 			<string>ind</string>
