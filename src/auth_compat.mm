@@ -2025,6 +2025,62 @@ static void hook_cdpd_should_silent_escrow(id, SEL, id, BOOL, void (^completion)
 static BOOL (*orig_cdpd_allow_enroll)(id, SEL) = nullptr;
 static BOOL hook_cdpd_allow_enroll(id, SEL) { return NO; }
 
+static bool is_sos_compat_followup_obj(id obj) {
+  if (!obj) return false;
+  SEL typeSel = sel_registerName("followUpType");
+  if ([obj respondsToSelector:typeSel]) {
+    id v = ((id(*)(id, SEL))objc_msgSend)(obj, typeSel);
+    if ([v isKindOfClass:[NSString class]] &&
+        [(NSString*)v isEqualToString:@"SOSCompatibilityMode"]) {
+      return true;
+    }
+  }
+  SEL uidSel = sel_registerName("uniqueIdentifier");
+  if ([obj respondsToSelector:uidSel]) {
+    id v = ((id(*)(id, SEL))objc_msgSend)(obj, uidSel);
+    if ([v isKindOfClass:[NSString class]] &&
+        [(NSString*)v isEqualToString:@"SOSCompatibilityMode"]) {
+      return true;
+    }
+  }
+  SEL sosSel = sel_registerName("sosCompatibilityType");
+  if ([obj respondsToSelector:sosSel]) {
+    id v = ((id(*)(id, SEL))objc_msgSend)(obj, sosSel);
+    if (v != nil) return true;
+  }
+  return false;
+}
+
+static BOOL (*orig_cdpd_post_item_for_ctx)(id, SEL, id, NSError* __autoreleasing*) = nullptr;
+static BOOL hook_cdpd_post_item_for_ctx(id self, SEL _cmd, id ctx, NSError* __autoreleasing* errOut) {
+  if (is_sos_compat_followup_obj(ctx)) {
+    logf("cdpd: suppress SOSCompatibilityMode follow-up (%s)", sel_getName(_cmd));
+    if (errOut) *errOut = nil;
+    return YES;
+  }
+  return orig_cdpd_post_item_for_ctx ? orig_cdpd_post_item_for_ctx(self, _cmd, ctx, errOut) : NO;
+}
+
+static BOOL (*orig_cdp_post_with_ctx)(id, SEL, id, NSError* __autoreleasing*) = nullptr;
+static BOOL hook_cdp_post_with_ctx(id self, SEL _cmd, id ctx, NSError* __autoreleasing* errOut) {
+  if (is_sos_compat_followup_obj(ctx)) {
+    logf("cdpd: suppress SOSCompatibilityMode follow-up (%s)", sel_getName(_cmd));
+    if (errOut) *errOut = nil;
+    return YES;
+  }
+  return orig_cdp_post_with_ctx ? orig_cdp_post_with_ctx(self, _cmd, ctx, errOut) : NO;
+}
+
+static BOOL (*orig_fl_post_item)(id, SEL, id, NSError* __autoreleasing*) = nullptr;
+static BOOL hook_fl_post_item(id self, SEL _cmd, id item, NSError* __autoreleasing* errOut) {
+  if (is_sos_compat_followup_obj(item)) {
+    logf("cdpd: suppress SOSCompatibilityMode follow-up (%s)", sel_getName(_cmd));
+    if (errOut) *errOut = nil;
+    return YES;
+  }
+  return orig_fl_post_item ? orig_fl_post_item(self, _cmd, item, errOut) : NO;
+}
+
 // ============================================================================
 // PART 4: App Store / Store / AMS / Mescal / FairPlay-guard / MediaToken hooks
 // ============================================================================
@@ -5979,6 +6035,9 @@ void install_all_hooks() {
   if (g_is_cdpd) {
     added += hook_method("CDPDClientHandler", "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:", false, (IMP)hook_cdpd_should_silent_escrow, (IMP*)&orig_cdpd_should_silent_escrow);
     added += hook_method("CDPDStateMachine", "shouldAllowCDPEnrollment", false, (IMP)hook_cdpd_allow_enroll, (IMP*)&orig_cdpd_allow_enroll);
+    added += hook_method("CDPDFollowUpController", "postFollowUpItemForContext:error:", false, (IMP)hook_cdpd_post_item_for_ctx, (IMP*)&orig_cdpd_post_item_for_ctx);
+    added += hook_method("CDPFollowUpController", "postFollowUpWithContext:error:", false, (IMP)hook_cdp_post_with_ctx, (IMP*)&orig_cdp_post_with_ctx);
+    added += hook_method("FLFollowUpController", "postFollowUpItem:error:", false, (IMP)hook_fl_post_item, (IMP*)&orig_fl_post_item);
   }
 
   if (g_is_store_proc) {
