@@ -99,9 +99,24 @@ static CFMutableDictionaryRef make_specific_genp_delete_query(CFDictionaryRef di
     return NULL;
   }
   CFTypeRef svc = CFDictionaryGetValue(dict, kSecAttrService);
-  CFTypeRef acct = CFDictionaryGetValue(dict, kSecAttrAccount);
-  if (!is_nonempty_sec_attr(svc) || !is_nonempty_sec_attr(acct)) {
+  if (!is_nonempty_sec_attr(svc)) {
     return NULL;
+  }
+  CFTypeRef acct = CFDictionaryGetValue(dict, kSecAttrAccount);
+  CFTypeRef effAcct = NULL;
+  if (is_nonempty_sec_attr(acct)) {
+    effAcct = acct;
+  } else {
+    CFTypeRef lim = CFDictionaryGetValue(dict, kSecMatchLimit);
+    bool limitAll = (lim && CFGetTypeID(lim) == CFStringGetTypeID() &&
+                     CFEqual(lim, kSecMatchLimitAll));
+    bool acctEmpty = (acct == NULL) ||
+                     (CFGetTypeID(acct) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)acct) == 0) ||
+                     (CFGetTypeID(acct) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)acct) == 0);
+    if (limitAll || !acctEmpty) {
+      return NULL;
+    }
+    effAcct = CFSTR("");
   }
   CFMutableDictionaryRef delQ =
       CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
@@ -110,7 +125,7 @@ static CFMutableDictionaryRef make_specific_genp_delete_query(CFDictionaryRef di
   if (!delQ) return NULL;
   CFDictionarySetValue(delQ, kSecClass, cls);
   CFDictionarySetValue(delQ, kSecAttrService, svc);
-  CFDictionarySetValue(delQ, kSecAttrAccount, acct);
+  CFDictionarySetValue(delQ, kSecAttrAccount, effAcct);
   const CFStringRef optKeys[] = {
       kSecAttrAccessGroup,
       kSecAttrSynchronizable,

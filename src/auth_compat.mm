@@ -1913,19 +1913,40 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
+    NSString* dstat = @"none";
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* pd = (NSDictionary*)pl;
+        bkeys = join_key_names(pd);
+        id dels = pd[@"delegates"];
+        if ([dels isKindOfClass:[NSDictionary class]]) {
+          NSDictionary* dd = (NSDictionary*)dels;
+          NSArray* sortedKeys = [[dd allKeys] sortedArrayUsingSelector:@selector(compare:)];
+          NSMutableArray<NSString*>* items = [NSMutableArray arrayWithCapacity:sortedKeys.count];
+          for (id dk in sortedKeys) {
+            if (![dk isKindOfClass:[NSString class]]) continue;
+            id dv = dd[dk];
+            long ds = -9999;
+            if ([dv isKindOfClass:[NSDictionary class]]) {
+              id stv = ((NSDictionary*)dv)[@"status"];
+              if ([stv respondsToSelector:@selector(integerValue)]) ds = static_cast<long>([stv integerValue]);
+            }
+            [items addObject:[NSString stringWithFormat:@"%@:%ld", (NSString*)dk, ds]];
+          }
+          if (items.count > 0) dstat = [items componentsJoinedByString:@","];
+        }
+      }
     }
-    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
+    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s] dstat=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
          [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
          mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
-         bkeys.UTF8String ?: "none");
+         bkeys.UTF8String ?: "none", dstat.UTF8String ?: "none");
   }
   return ret;
 }
@@ -2499,6 +2520,39 @@ static char kCkRhKeysAssocKey;
 static constexpr NSUInteger kCkMaxTraceBytes = 8192;
 static std::atomic<int> g_ck_req_log_count{0};
 static std::atomic<int> g_ck_resp_log_count{0};
+static __thread int t_in_ck_hook = 0;
+
+static NSURLRequest* align_cloudd_request(NSURLRequest* req) {
+  if (!g_is_cloudd || t_in_ck_hook > 0 || ![req isKindOfClass:[NSURLRequest class]] || !req.URL) {
+    return req;
+  }
+  if (!url_is_icloud_host(req.URL.absoluteString)) return req;
+  t_in_ck_hook++;
+  NSDictionary* hdrs = fetch_anisette_json(false);
+  NSString* ci = hdrs[@"X-Idroid-GSA-Client-Info"];
+  NSString* did = hdrs[@"X-Idroid-GSA-Device-Id"];
+  NSURLRequest* eff = req;
+  if ([ci isKindOfClass:[NSString class]] && ci.length > 0 &&
+      [did isKindOfClass:[NSString class]] && did.length > 0) {
+    NSMutableURLRequest* mreq = [req mutableCopy];
+    if (mreq) {
+      [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+      [mreq setValue:did forHTTPHeaderField:@"X-Mme-Device-Id"];
+      [mreq setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+      [mreq setValue:did forHTTPHeaderField:@"Device-UDID"];
+      [mreq setValue:did forHTTPHeaderField:@"X-Apple-Device-Id"];
+      for (NSString* k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO"]) {
+        id v = hdrs[k];
+        if ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) {
+          [mreq setValue:(NSString*)v forHTTPHeaderField:k];
+        }
+      }
+      eff = mreq;
+    }
+  }
+  t_in_ck_hook--;
+  return eff;
+}
 
 static void log_ck_request(NSURLSession* session, NSURLRequest* req) {
   if (!g_is_cloudd || ![req isKindOfClass:[NSURLRequest class]] || !req.URL) return;
@@ -2517,29 +2571,40 @@ static void log_ck_request(NSURLSession* session, NSURLRequest* req) {
       ? object_getClassName(session.delegate) : "nil";
   NSString* origCi = [req valueForHTTPHeaderField:@"X-MMe-Client-Info"] ?: @"none";
   NSString* ua = [req valueForHTTPHeaderField:@"User-Agent"] ?: @"none";
+  NSString* cid = [req valueForHTTPHeaderField:@"X-CloudKit-ContainerId"] ?: @"none";
   NSString* authTok = [req valueForHTTPHeaderField:@"X-CloudKit-AuthToken"];
   NSString* authHdr = [req valueForHTTPHeaderField:@"Authorization"];
   NSString* authScheme = @"none";
+  char authHash[16] = "none";
   if (authHdr.length > 0) {
     NSRange sp = [authHdr rangeOfString:@" "];
     authScheme = (sp.location != NSNotFound) ? [authHdr substringToIndex:sp.location] : @"raw";
+    NSData* ad = [authHdr dataUsingEncoding:NSUTF8StringEncoding];
+    if (ad.length > 0) {
+      unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+      CC_SHA256(ad.bytes, static_cast<CC_LONG>(ad.length), digest);
+      snprintf(authHash, sizeof(authHash), "%02x%02x%02x%02x",
+               digest[0], digest[1], digest[2], digest[3]);
+    }
   }
   NSString* md = [req valueForHTTPHeaderField:@"X-Apple-I-MD"];
   NSString* mdm = [req valueForHTTPHeaderField:@"X-Apple-I-MD-M"];
   NSString* did = [req valueForHTTPHeaderField:@"X-Mme-Device-Id"];
   NSString* hkeys = join_key_names(req.allHTTPHeaderFields);
 
-  logf("CKReq method=%s host=%s path=%s c=%s del=%s origCi=%.48s ua=%.48s authTokLen=%lu authHdr=%s(%lu) mdLen=%lu mdmLen=%lu didLen=%lu hkeys=[%s]",
+  logf("CKReq method=%s host=%s path=%s c=%s cid=%.48s del=%s origCi=%.48s ua=%.48s authTokLen=%lu authHdr=%s(%lu) authHash=%.8s mdLen=%lu mdmLen=%lu didLen=%lu hkeys=[%s]",
        req.HTTPMethod.UTF8String ?: "?",
        req.URL.host.UTF8String ?: "?",
        req.URL.path.UTF8String ?: "/",
        container.UTF8String ?: "none",
+       cid.UTF8String ?: "none",
        delName ?: "nil",
        origCi.UTF8String ?: "none",
        ua.UTF8String ?: "none",
        static_cast<unsigned long>(authTok.length),
        authScheme.UTF8String ?: "none",
        static_cast<unsigned long>(authHdr.length),
+       authHash,
        static_cast<unsigned long>(md.length),
        static_cast<unsigned long>(mdm.length),
        static_cast<unsigned long>(did.length),
@@ -2548,15 +2613,17 @@ static void log_ck_request(NSURLSession* session, NSURLRequest* req) {
 
 static id (*orig_ck_datatask_req)(id, SEL, NSURLRequest*) = nullptr;
 static id hook_ck_datatask_req(id self, SEL _cmd, NSURLRequest* req) {
-  if (g_is_cloudd) log_ck_request((NSURLSession*)self, req);
-  return orig_ck_datatask_req ? orig_ck_datatask_req(self, _cmd, req) : nil;
+  NSURLRequest* effReq = g_is_cloudd ? align_cloudd_request(req) : req;
+  if (g_is_cloudd) log_ck_request((NSURLSession*)self, effReq);
+  return orig_ck_datatask_req ? orig_ck_datatask_req(self, _cmd, effReq) : nil;
 }
 
 static id (*orig_ck_datatask_req_comp)(id, SEL, NSURLRequest*, void (^)(NSData*, NSURLResponse*, NSError*)) = nullptr;
 static id hook_ck_datatask_req_comp(id self, SEL _cmd, NSURLRequest* req,
                                     void (^completion)(NSData*, NSURLResponse*, NSError*)) {
-  if (g_is_cloudd) log_ck_request((NSURLSession*)self, req);
-  return orig_ck_datatask_req_comp ? orig_ck_datatask_req_comp(self, _cmd, req, completion) : nil;
+  NSURLRequest* effReq = g_is_cloudd ? align_cloudd_request(req) : req;
+  if (g_is_cloudd) log_ck_request((NSURLSession*)self, effReq);
+  return orig_ck_datatask_req_comp ? orig_ck_datatask_req_comp(self, _cmd, effReq, completion) : nil;
 }
 
 static void (*orig_ck_did_recv_resp)(id, SEL, NSURLSession*, NSURLSessionDataTask*, NSURLResponse*,
